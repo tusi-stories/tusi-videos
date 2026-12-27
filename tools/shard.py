@@ -79,7 +79,12 @@ def main():
     if not studio.frames(js, folder, W, H, ss, items):
         fail('frames still missing (budget ran out). Re-run to continue.')
     seg_dur = (end - start) / fps
+    # Frames are named by their GLOBAL number (00200.jpg ...), so ffmpeg
+    # must start reading at `start`, not at 0 (its default). Without this,
+    # every shard with start > 0 fails with "Could find no file ... 0-4"
+    # (shard 0 worked only because it starts at 0).
     studio.run('ffmpeg', '-y', '-v', 'error', '-framerate', str(fps),
+               '-start_number', str(start),
                '-i', f'{folder}/%05d.jpg', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
                '-crf', '20', '-preset', 'medium', '-t', f'{seg_dur:.3f}', seg)
     # Verify the segment before deleting the frames.
