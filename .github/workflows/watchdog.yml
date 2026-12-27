@@ -1,0 +1,102 @@
+# Watchdog for the "Render film" workflow (see render.yml in this folder).
+#
+# What it does:
+#   Every 10 minutes it looks at the LATEST run of the Render film
+#   workflow on this repo. If that run is still going, or it succeeded,
+#   it does nothing. If it finished FAILED or CANCELLED, it re-runs ONLY
+#   the failed jobs (gh run rerun --failed) — never a whole new render,
+#   never a run that already succeeded.
+#
+# How attempts are counted (simplest approach — no state file, no extra
+# branch, no extra permissions):
+#   GitHub itself counts attempts on the run: run_attempt = 1 is the
+#   original dispatch, 2/3/4 are reruns. The watchdog allows at most
+#   3 reruns of one render run (attempts 2, 3 and 4). Once a run has been
+#   attempted 4 times and still fails, the watchdog logs a clear
+#   GIVING UP message and stops — it never spams retries forever.
+#   A NEW manual dispatch (workflow_dispatch on Render film) starts a
+#   fresh run with run_attempt = 1, so its own 3 reruns apply.
+#
+# Cost: $0. Standard ubuntu-latest runner, ~1 min per tick, no secrets
+# (uses the GITHUB_TOKEN Actions already provides), no paid service,
+# no GPU, no HyperFrames, no local rendering. The watchdog only
+# resumes failed work; it never starts a render on its own.
+name: Watchdog render
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'  # every 10 minutes
+  workflow_dispatch:  # manual check / manual retry trigger
+
+permissions:
+  contents: read
+  actions: write  # needed to re-run failed jobs of the render workflow
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check latest render run and rerun failed jobs if needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Latest run of the Render film workflow (render.yml), most recent first.
+          RUN_JSON=$(gh api "repos/${{ github.repository }}/actions/workflows/render.yml/runs?per_page=1" --jq '.workflow_runs[0] // empty')
+
+          if [ -z "$RUN_JSON" ] || [ "$RUN_JSON" = "null" ]; then
+            echo "No runs of 'Render film' yet — nothing to watch."
+            exit 0
+          fi
+
+          RUN_ID=$(echo "$RUN_JSON" | jq -r '.id')
+          STATUS=$(echo "$RUN_JSON" | jq -r '.status')
+          CONCLUSION=$(echo "$RUN_JSON" | jq -r '.conclusion')
+          ATTEMPT=$(echo "$RUN_JSON" | jq -r '.run_attempt')
+          echo "Latest render run: id=$RUN_ID status=$STATUS conclusion=$CONCLUSION attempt=$ATTEMPT"
+
+          # Still running (queued / in_progress / waiting)? Leave it alone.
+          if [ "$STATUS" != "completed" ]; then
+            echo "Render run $RUN_ID is still $STATUS — nothing to do."
+            exit 0
+          fi
+
+          # Succeeded? Never re-run a run that already succeeded.
+          if [ "$CONCLUSION" = "success" ]; then
+            echo "Render run $RUN_ID succeeded — nothing to do."
+            exit 0
+          fi
+
+          # Only failure-type endings get a retry. Anything else is left alone.
+          case "$CONCLUSION" in
+            failure|cancelled|timed_out|action_required|startup_failure)
+              ;;
+            *)
+              echo "Render run $RUN_ID ended with conclusion '$CONCLUSION' — not retrying."
+              exit 0
+              ;;
+          esac
+
+          # Show exactly which jobs broke (the 20 render shards are named
+          # "render (0)" ... "render (19)", plus "setup" and "stitch").
+          echo "Failed/cancelled jobs in render run $RUN_ID:"
+          gh api "repos/${{ github.repository }}/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | " - \(.name): \(.conclusion)"'
+
+          # Attempt cap: at most 3 reruns per render run (attempts 2, 3, 4).
+          # If it has already been attempted 4 times and still fails, stop.
+          if [ "$ATTEMPT" -ge 4 ]; then
+            echo "GIVING UP: render run $RUN_ID has already been attempted $ATTEMPT times (1 original + 3 reruns) and still fails. No more automatic retries — fix it by hand and dispatch a new render."
+            exit 0
+          fi
+
+          echo "Rerunning only the failed jobs of render run $RUN_ID (rerun $ATTEMPT of 3, attempt $ATTEMPT -> $((ATTEMPT + 1)))..."
+          gh run rerun "$RUN_ID" --failed
+          echo "Rerun requested for render run $RUN_ID."

@@ -1,0 +1,167 @@
+# Render the roundhead film on GitHub Actions (free, public repo).
+#
+# How it works (see tools/shard.py and tools/stitch.py for the details):
+#   1. The `setup` job turns the shard count into a matrix [0..N-1].
+#   2. The `render` job runs N parallel jobs on free standard runners.
+#      Each job renders its own frame range with the engine's own tools
+#      (tools/studio.py: Playwright + SwiftShader, no GPU) and uploads ONE
+#      small segment video (work/seg_NN.mp4, ~16 MB) instead of raw frames.
+#      Raw frames would be ~2.0 GB for a 15-min film (25,548 x ~79 KB),
+#      which does NOT fit GitHub Free's 500 MB artifact storage. Segments
+#      at CRF 20 are ~320 MB for the whole film, and they are deleted right
+#      after the stitch job downloads them, so the peak stays under 500 MB.
+#   3. The `stitch` job downloads the segments, deletes their artifacts,
+#      concatenates them with ffmpeg, mixes the voice + SFX exactly like
+#      the engine's own encode(), and uploads FINAL.mp4 + FINAL_small.mp4.
+#
+# Storage math (free plan = 500 MB artifact storage, so download the same day):
+#   segments: ~16 MB each x 20 = ~320 MB, retention 1 day, deleted by stitch
+#   FINAL.mp4 (15 min, CRF 20): ~270 MB, retention 2 days
+#   FINAL_small.mp4 (854x480): ~70 MB, retention 2 days
+#   Peak during a run: ~320 MB. After the run: ~340 MB until it expires.
+#   Do NOT raise the retention, and do NOT keep several finals: two finals
+#   already use ~540 MB, over the free limit.
+#
+# Cost: $0. Public repo = unlimited free standard runners, 20 concurrent
+# jobs, 4 vCPU / 16 GB, 6 h per job. No secrets, no paid service, no GPU.
+# The render job's npm ci + Playwright install take ~5 min per job; the
+# frames themselves are the rest. The 40-60 min wall-clock figure for a
+# full 15-min film is an ESTIMATE from research, NOT measured yet: the
+# 30s test run is what measures the real speed.
+name: Render film
+
+on:
+  workflow_dispatch:
+    inputs:
+      ss:
+        description: 'Supersampling: 1 = fast, 1.5 = smoother edges (about 2x slower)'
+        required: false
+        default: '1'
+        type: choice
+        options: ['1', '1.5']
+      shards:
+        description: 'Parallel shard jobs (20 for a full video, 4 for a short test)'
+        required: false
+        default: '20'
+        type: choice
+        options: ['4', '10', '20']
+
+permissions:
+  contents: read
+  actions: write  # lets the stitch job delete the segment artifacts
+
+concurrency:
+  group: render-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          python3 -c "import json; print('matrix=' + json.dumps(list(range(int('${{ inputs.shards }}')))))" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install ffmpeg, Python deps, Chromium
+        run: |
+          which ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          python3 -m pip install -q --break-system-packages playwright numpy scipy pillow
+          python3 -m playwright install --with-deps chromium
+
+      - name: Install Node deps
+        run: npm ci --no-audit --no-fund
+
+      - name: Prepare audio (mp3 -> wav)
+        # The repo stores the voice as public/vo.mp3 (small). The engine
+        # wants public/vo.wav (48 kHz), so convert it here. Same for SFX.
+        run: |
+          if [ -f public/vo.mp3 ] && [ ! -f public/vo.wav ]; then ffmpeg -y -v error -i public/vo.mp3 -ar 48000 public/vo.wav; fi
+          if [ -f public/sfx.mp3 ] && [ ! -f public/sfx.wav ]; then ffmpeg -y -v error -i public/sfx.mp3 -ar 48000 public/sfx.wav; fi
+
+      - name: Render shard
+        env:
+          BUDGET: '5400'  # 90 min of frame budget inside the shard (9 min is the engine default)
+          SS: ${{ inputs.ss }}
+        run: python3 tools/shard.py ${{ matrix.shard }} ${{ inputs.shards }}
+
+      - name: Upload segment
+        uses: actions/upload-artifact@v4
+        with:
+          name: seg-${{ matrix.shard }}
+          path: |
+            work/seg_*.mp4
+            work/film_info.json
+          retention-days: 1
+          compression-level: 0  # segments are already compressed video
+          if-no-files-found: error
+
+  stitch:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: which ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+
+      - name: Download segments
+        uses: actions/download-artifact@v4
+        with:
+          pattern: seg-*
+          path: work/segments
+          merge-multiple: true
+
+      - name: Delete segment artifacts (free the storage)
+        # The segments now live in work/segments on this runner. Delete the
+        # artifacts BEFORE uploading the final, so the peak stays under the
+        # free 500 MB limit. If this step fails, the run still continues;
+        # the segments expire after 1 day on their own.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        continue-on-error: true
+        run: |
+          ids=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" --jq '.artifacts[] | select(.name | startswith("seg-")) | .id')
+          for id in $ids; do gh api -X DELETE "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts/$id" --silent || echo "could not delete artifact $id"; done
+          echo "segment artifacts deleted"
+
+      - name: Prepare audio (mp3 -> wav)
+        run: |
+          if [ -f public/vo.mp3 ] && [ ! -f public/vo.wav ]; then ffmpeg -y -v error -i public/vo.mp3 -ar 48000 public/vo.wav; fi
+          if [ -f public/sfx.mp3 ] && [ ! -f public/sfx.wav ]; then ffmpeg -y -v error -i public/sfx.mp3 -ar 48000 public/sfx.wav; fi
+
+      - name: Stitch final video
+        run: python3 tools/stitch.py work/segments out
+
+      - name: Upload final video
+        uses: actions/upload-artifact@v4
+        with:
+          name: FINAL
+          path: |
+            out/FINAL.mp4
+            out/FINAL_small.mp4
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
