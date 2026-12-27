@@ -1,0 +1,8 @@
+# Never commit these: installed deps, rendered frames, renders, big audio.
+node_modules/
+work/
+out/
+public/*.wav
+*.mp4
+.DS_Store
+__pycache__/
